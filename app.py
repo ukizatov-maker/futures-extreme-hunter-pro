@@ -23,7 +23,14 @@ def tickers(ex):
  base='https://contract.mexc.com'
  info=get(base+'/api/v1/contract/detail')['data']
  allowed={x['symbol'] for x in info if x.get('quoteCoin')=='USDT' and x.get('state')==0}
- return [(x['symbol'],float(x['lastPrice']),float(x['high24Price']),float(x.get('lower24Price',x.get('low24Price')))) for x in get(base+'/api/v1/contract/ticker')['data'] if x['symbol'] in allowed]
+ out=[]
+ for x in get(base+'/api/v1/contract/ticker')['data']:
+  if x['symbol'] not in allowed:continue
+  try:
+   p,h,l=map(float,(x['lastPrice'],x['high24Price'],x.get('lower24Price',x.get('low24Price'))))
+   if min(p,h,l)>0:out.append((x['symbol'],p,h,l))
+  except (ValueError,TypeError,KeyError):continue
+ return out
 def history(ex,s):
  key=(ex,s)
  if key in cache and time.time()-cache[key][0]<900:return cache[key][1]
@@ -58,16 +65,16 @@ def scan_one(ex,t,load=True):
     failures.pop(key,None)
    except Exception as e:failures[key]=str(e)
   for n,label in [(168,'7д'),(720,'30д')]:
-   if len(b)>=n:ranges.append((label,max(x[0] for x in b[-n:]),min(x[1] for x in b[-n:])))
+   if len(b)>=n:ranges.append((label,max(p,max(x[0] for x in b[-n:])),min(p,min(x[1] for x in b[-n:]))))
   highs=[a for a,h,l in ranges if 0<= (h-p)/h<=.10]
   lows=[a for a,h,l in ranges if 0<= (p-l)/l<=.10]
-  if not highs and not lows:return None
+  # Retain all valid tickers for nearest-extreme ranking.
   if len(b)<15:
    side='SHORT' if highs and not lows else 'LONG' if lows and not highs else 'WAIT'
    return dict(exchange=ex,symbol=s,price=p,high=highs,low=lows,side=side,confirmed=False,sl=None,tp=None,score=len(highs)+len(lows),ranges=ranges)
   closes=[x[2] for x in b[-15:]]
   atr=sum(max(x[0]-x[1],abs(x[0]-b[i-1][2]),abs(x[1]-b[i-1][2])) for i,x in enumerate(b) if i>=len(b)-14)/14
-  if atr<=0:return None
+  if atr<=0:atr=p*.003
   side='SHORT' if highs and not lows else 'LONG' if lows and not highs else 'WAIT'
   confirmed=(side=='SHORT' and closes[-1]<closes[-2]<closes[-3]) or (side=='LONG' and closes[-1]>closes[-2]>closes[-3])
   risk=max(atr,p*.003)
@@ -98,6 +105,10 @@ def paper(rows,prices):
     break
   db.commit()
   state['balance']=balance
+history_pool=ThreadPoolExecutor(max_workers=2)
+def load_batch(ex,batch):
+ with ThreadPoolExecutor(max_workers=4) as pool:
+  list(pool.map(lambda t:scan_one(ex,t),batch))
 def loop():
  while True:
   start=time.time();rows=[];prices={};errors={};coverage={}
@@ -108,9 +119,9 @@ def loop():
     missing=[t for t in ts if (ex,t[0]) not in cache or time.time()-cache[(ex,t[0])][0]>=900]
     ready=[t for t in ts if t not in missing]
     eligible=[t for t in missing if time.time()-retry.get((ex,t[0]),0)>120]
-    batch=eligible[:40]
-    with ThreadPoolExecutor(max_workers=4) as pool:
-     list(pool.map(lambda t:scan_one(ex,t),batch))
+    batch=sorted(eligible,key=lambda t:retry.get((ex,t[0]),0))[:40]
+    # History is refreshed independently from the live ticker scan.
+    if batch:history_pool.submit(load_batch,ex,batch)
     # Daily extrema are evaluated for every ticker even without history.
     batch=ts
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -118,9 +129,10 @@ def loop():
     coverage[ex]=dict(total=len(ts),cached=sum((ex,t[0]) in cache for t in ts),history_errors=sum(k[0]==ex for k in failures))
    except Exception as e:errors[ex]=str(e)
   rows.sort(key=lambda r:(sum(x in ['30д','7д','24ч'] for x in r['high']+r['low']),r['confirmed'],r['score']),reverse=True)
-  paper(rows,prices)
+  try:paper(rows,prices)
+  except Exception as e:errors['paper']=str(e)
   with lock:state.update(rows=rows,errors=errors,coverage=coverage,updated=time.time(),asia_active=datetime.now(timezone.utc).hour<9)
-  time.sleep(max(1,30-(time.time()-start)))
+  time.sleep(max(1,180-(time.time()-start)))
 @app.route('/healthz')
 def health():return 'ok'
 @app.route('/api')
@@ -130,9 +142,9 @@ def api():
   return jsonify(dict(state,trades=trades))
 @app.route('/')
 def home():return render_template_string(HTML)
-HTML="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>EXTREME HUNTER PRO</title><style>body{background:#0b1220;color:#e3edf8;font:15px system-ui;margin:16px}h1{font-size:23px;color:#64e9e0}section,article{background:#152238;border:1px solid #293b54;border-radius:14px;padding:14px;margin:10px 0}small{color:#a8b9ce}.LONG{color:#46e4a0}.SHORT{color:#ff8290}select{background:#152238;color:white;padding:10px;border-radius:8px}b{font-size:18px}</style><h1>FUTURES EXTREME HUNTER PRO</h1><small>Демо • USDT Futures • 1–10% • 24ч / 7д / 30д • x3</small><section id="status">Загрузка реальных котировок...</section><select id="filter"><option value="">Все биржи</option><option>Binance</option><option>MEXC</option></select><section><label for="distance">Расстояние до экстремума: <b id="pct">1%</b></label><input id="distance" type="range" min="1" max="10" step="1" value="1" style="width:100%;accent-color:#64e9e0"><small>1% — ближе к вершине или дну; 10% — шире зона поиска. Демо-сделки используют 1%.</small></section><div id="rows"></div><section>Азия: 03:00–12:00 Минск (00:00–09:00 UTC). Экстремумы с момента запуска наблюдения; приоритет 30д / 7д / 24ч.</section><h2>Журнал демо-сделок</h2><div id="journal"></div><script>
+HTML="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>EXTREME HUNTER PRO</title><style>body{background:#0b1220;color:#e3edf8;font:15px system-ui;margin:16px}h1{font-size:23px;color:#64e9e0}section,article{background:#152238;border:1px solid #293b54;border-radius:14px;padding:14px;margin:10px 0}small{color:#a8b9ce}.LONG{color:#46e4a0}.SHORT{color:#ff8290}select{background:#152238;color:white;padding:10px;border-radius:8px}b{font-size:18px}</style><h1>FUTURES EXTREME HUNTER PRO</h1><small>Демо • USDT Futures • 1–10% • 24ч / 7д / 30д • x3 • сканирование каждые 3 минуты</small><section id="status">Загрузка реальных котировок...</section><select id="filter"><option value="">Все биржи</option><option>Binance</option><option>MEXC</option></select><section><label for="distance">Расстояние до экстремума: <b id="pct">1%</b></label><input id="distance" type="range" min="1" max="10" step="1" value="1" style="width:100%;accent-color:#64e9e0"><small>1% — ближе к вершине или дну; 10% — шире зона поиска. Демо-сделки используют 1%.</small></section><div id="rows"></div><section>Азия: 03:00–12:00 Минск (00:00–09:00 UTC). Экстремумы с момента запуска наблюдения; приоритет 30д / 7д / 24ч.</section><h2>Журнал демо-сделок</h2><div id="journal"></div><script>
 const fmt=x=>x===null?'нет данных':Number(x).toPrecision(7);
-let latest=null;async function refresh(){try{let d=latest=await(await fetch('/api')).json();statusEl.textContent='Баланс: '+d.balance.toFixed(2)+' USDT | Азия: '+(d.asia_active?'активна':'вне окна')+' | '+(d.updated?new Date(d.updated*1000).toLocaleString():'первый проход')+' | '+JSON.stringify(d.coverage)+' | '+JSON.stringify(d.errors);document.getElementById('rows').innerHTML=d.rows.filter(r=>!filter.value||r.exchange===filter.value).map(r=>{let z=Number(distance.value)/100;let high=r.ranges.filter(([a,h,l])=>h>0&&(h-r.price)/h>=0&&(h-r.price)/h<=z).map(([a,h])=>a+' ('+((h-r.price)/h*100).toFixed(2)+'%)');let low=r.ranges.filter(([a,h,l])=>l>0&&(r.price-l)/l>=0&&(r.price-l)/l<=z).map(([a,h,l])=>a+' ('+((r.price-l)/l*100).toFixed(2)+'%)');return {...r,high,low,side:high.length&&low.length?'WAIT':high.length?'SHORT':'LONG',confirmed:r.confirmed&&((high.length&&!low.length&&r.side==='SHORT')||(low.length&&!high.length&&r.side==='LONG'))};}).filter(r=>r.high.length||r.low.length).map(r=>'<article><b>'+r.symbol+'</b> · '+r.exchange+' <strong class="'+r.side+'">'+r.side+'</strong><p>Максимум: '+r.high.join(', ')+' | Минимум: '+r.low.join(', ')+'</p><p>Цена '+fmt(r.price)+' | TP '+fmt(r.tp)+' | SL '+fmt(r.sl)+'</p><small>'+(r.confirmed?'Подтверждение импульса':'Разворот не подтвержден')+'</small></article>').join('')||'Пока нет совпадений';document.getElementById('journal').innerHTML=d.trades.map(t=>'<article>'+t[0]+' '+t[1]+' '+t[2]+' | Вход '+fmt(t[3])+' | '+(t[7]?'PnL '+t[8].toFixed(2):'Открыта')+'</article>').join('')||'Нет сделок';}catch(e){statusEl.textContent='Ошибка обновления: '+e;}}
-const statusEl=document.getElementById('status');const filter=document.getElementById('filter');const distance=document.getElementById('distance');distance.value=localStorage.getItem('extremeDistance')||'1';document.getElementById('pct').textContent=distance.value+'%';distance.oninput=()=>{document.getElementById('pct').textContent=distance.value+'%';localStorage.setItem('extremeDistance',distance.value);refresh();};filter.onchange=refresh;refresh();setInterval(refresh,30000);
+let latest=null;async function refresh(){try{let d=latest=await(await fetch('/api')).json();statusEl.textContent='Баланс: '+d.balance.toFixed(2)+' USDT | Азия: '+(d.asia_active?'активна':'вне окна')+' | '+(d.updated?new Date(d.updated*1000).toLocaleString():'первый проход')+' | '+JSON.stringify(d.coverage)+' | '+JSON.stringify(d.errors);document.getElementById('rows').innerHTML=d.rows.filter(r=>!filter.value||r.exchange===filter.value).map(r=>{let z=Number(distance.value)/100;let high=r.ranges.filter(([a,h,l])=>h>0&&(h-r.price)/h>=0&&(h-r.price)/h<=z).map(([a,h])=>a+' ('+((h-r.price)/h*100).toFixed(2)+'%)');let low=r.ranges.filter(([a,h,l])=>l>0&&(r.price-l)/l>=0&&(r.price-l)/l<=z).map(([a,h,l])=>a+' ('+((r.price-l)/l*100).toFixed(2)+'%)');return {...r,high,low,side:high.length&&low.length?'WAIT':high.length?'SHORT':'LONG',confirmed:r.confirmed&&((high.length&&!low.length&&r.side==='SHORT')||(low.length&&!high.length&&r.side==='LONG'))};}).filter(r=>r.high.length||r.low.length).map(r=>'<article><b>'+r.symbol+'</b> · '+r.exchange+' <strong class="'+r.side+'">'+r.side+'</strong><p>Максимум: '+r.high.join(', ')+' | Минимум: '+r.low.join(', ')+'</p><p>Цена '+fmt(r.price)+' | TP '+fmt(r.tp)+' | SL '+fmt(r.sl)+'</p><small>'+(r.confirmed?'Подтверждение импульса':'Разворот не подтвержден')+'</small></article>').join('')||(!d.updated?'Первое сканирование...':Object.keys(d.errors).length?'Нет совпадений; проверьте ошибки бирж выше':'В выбранной зоне нет токенов. Ближайшие: '+d.rows.filter(r=>!filter.value||r.exchange===filter.value).map(r=>({s:r.symbol,e:r.exchange,v:Math.min(...r.ranges.flatMap(([a,h,l])=>[Math.abs(h-r.price)/h*100,Math.abs(r.price-l)/l*100]))})).sort((a,b)=>a.v-b.v).slice(0,10).map(r=>'<p>'+r.s+' '+r.e+' — '+r.v.toFixed(2)+'%</p>').join(''));document.getElementById('journal').innerHTML=d.trades.map(t=>'<article>'+t[0]+' '+t[1]+' '+t[2]+' | Вход '+fmt(t[3])+' | '+(t[7]?'PnL '+t[8].toFixed(2):'Открыта')+'</article>').join('')||'Нет сделок';}catch(e){statusEl.textContent='Ошибка обновления: '+e;}}
+const statusEl=document.getElementById('status');const filter=document.getElementById('filter');const distance=document.getElementById('distance');distance.value=localStorage.getItem('extremeDistance')||'1';document.getElementById('pct').textContent=distance.value+'%';distance.oninput=()=>{document.getElementById('pct').textContent=distance.value+'%';localStorage.setItem('extremeDistance',distance.value);refresh();};filter.onchange=refresh;refresh();setInterval(refresh,10000);
 </script></html>"""
 threading.Thread(target=loop,daemon=True).start()
