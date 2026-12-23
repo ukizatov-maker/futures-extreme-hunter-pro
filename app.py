@@ -1,10 +1,12 @@
 import time, threading, requests, sqlite3, math
+from datetime import datetime, timezone
 from flask import Flask, jsonify, render_template_string
 from concurrent.futures import ThreadPoolExecutor
 app=Flask(__name__)
 lock=threading.Lock()
 state={'rows':[],'errors':{},'updated':0,'coverage':{},'balance':1000}
 cache={}
+asia={}
 failures={}
 retry={}
 db=sqlite3.connect('paper.db',check_same_thread=False)
@@ -39,6 +41,14 @@ def scan_one(ex,t,load=True):
  try:
   if p<=0:return None
   ranges=[('24ч',max(h,p),min(l,p))]
+  now=datetime.now(timezone.utc)
+  akey=(ex,s)
+  if now.hour<9:
+   old=asia.get(akey)
+   if not old or old[0]!=now.date():old=(now.date(),p,p)
+   asia[akey]=(now.date(),max(old[1],p),min(old[2],p))
+  old=asia.get(akey)
+  if old and old[0]==now.date() and old[1]>old[2]:ranges.append(('Азия (наблюдение)',old[1],old[2]))
   key=(ex,s)
   b=cache.get(key,(0,[]))[1]
   if load and time.time()-cache.get(key,(0,[]))[0]>=900 and time.time()-retry.get(key,0)>120:
@@ -106,9 +116,9 @@ def loop():
      rows.extend(r for r in pool.map(lambda t:scan_one(ex,t,False),batch) if r)
     coverage[ex]=dict(total=len(ts),cached=sum((ex,t[0]) in cache for t in ts),history_errors=sum(k[0]==ex for k in failures))
    except Exception as e:errors[ex]=str(e)
-  rows.sort(key=lambda r:(r['confirmed'],r['score']),reverse=True)
+  rows.sort(key=lambda r:(sum(x in ['30д','7д','24ч'] for x in r['high']+r['low']),r['confirmed'],r['score']),reverse=True)
   paper(rows,prices)
-  with lock:state.update(rows=rows,errors=errors,coverage=coverage,updated=time.time())
+  with lock:state.update(rows=rows,errors=errors,coverage=coverage,updated=time.time(),asia_active=datetime.now(timezone.utc).hour<9)
   time.sleep(max(1,30-(time.time()-start)))
 @app.route('/healthz')
 def health():return 'ok'
@@ -119,9 +129,9 @@ def api():
   return jsonify(dict(state,trades=trades))
 @app.route('/')
 def home():return render_template_string(HTML)
-HTML="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>EXTREME HUNTER PRO</title><style>body{background:#0b1220;color:#e3edf8;font:15px system-ui;margin:16px}h1{font-size:23px;color:#64e9e0}section,article{background:#152238;border:1px solid #293b54;border-radius:14px;padding:14px;margin:10px 0}small{color:#a8b9ce}.LONG{color:#46e4a0}.SHORT{color:#ff8290}select{background:#152238;color:white;padding:10px;border-radius:8px}b{font-size:18px}</style><h1>FUTURES EXTREME HUNTER PRO</h1><small>Демо • USDT Futures • 1% • 24ч / 7д / 30д • x3</small><section id="status">Загрузка реальных котировок...</section><select id="filter"><option value="">Все биржи</option><option>Binance</option><option>MEXC</option></select><div id="rows"></div><h2>Журнал демо-сделок</h2><div id="journal"></div><script>
+HTML="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>EXTREME HUNTER PRO</title><style>body{background:#0b1220;color:#e3edf8;font:15px system-ui;margin:16px}h1{font-size:23px;color:#64e9e0}section,article{background:#152238;border:1px solid #293b54;border-radius:14px;padding:14px;margin:10px 0}small{color:#a8b9ce}.LONG{color:#46e4a0}.SHORT{color:#ff8290}select{background:#152238;color:white;padding:10px;border-radius:8px}b{font-size:18px}</style><h1>FUTURES EXTREME HUNTER PRO</h1><small>Демо • USDT Futures • 1% • 24ч / 7д / 30д • x3</small><section id="status">Загрузка реальных котировок...</section><select id="filter"><option value="">Все биржи</option><option>Binance</option><option>MEXC</option></select><div id="rows"></div><section>Азия: 03:00–12:00 Минск (00:00–09:00 UTC). Экстремумы с момента запуска наблюдения; приоритет 30д / 7д / 24ч.</section><h2>Журнал демо-сделок</h2><div id="journal"></div><script>
 const fmt=x=>x===null?'нет данных':Number(x).toPrecision(7);
-async function refresh(){try{let d=await(await fetch('/api')).json();statusEl.textContent='Баланс: '+d.balance.toFixed(2)+' USDT | '+(d.updated?new Date(d.updated*1000).toLocaleString():'первый проход')+' | '+JSON.stringify(d.coverage)+' | '+JSON.stringify(d.errors);document.getElementById('rows').innerHTML=d.rows.filter(r=>!filter.value||r.exchange===filter.value).map(r=>'<article><b>'+r.symbol+'</b> · '+r.exchange+' <strong class="'+r.side+'">'+r.side+'</strong><p>Максимум: '+r.high.join(', ')+' | Минимум: '+r.low.join(', ')+'</p><p>Цена '+fmt(r.price)+' | TP '+fmt(r.tp)+' | SL '+fmt(r.sl)+'</p><small>'+(r.confirmed?'Подтверждение импульса':'Разворот не подтвержден')+'</small></article>').join('')||'Пока нет совпадений';document.getElementById('journal').innerHTML=d.trades.map(t=>'<article>'+t[0]+' '+t[1]+' '+t[2]+' | Вход '+fmt(t[3])+' | '+(t[7]?'PnL '+t[8].toFixed(2):'Открыта')+'</article>').join('')||'Нет сделок';}catch(e){statusEl.textContent='Ошибка обновления: '+e;}}
+async function refresh(){try{let d=await(await fetch('/api')).json();statusEl.textContent='Баланс: '+d.balance.toFixed(2)+' USDT | Азия: '+(d.asia_active?'активна':'вне окна')+' | '+(d.updated?new Date(d.updated*1000).toLocaleString():'первый проход')+' | '+JSON.stringify(d.coverage)+' | '+JSON.stringify(d.errors);document.getElementById('rows').innerHTML=d.rows.filter(r=>!filter.value||r.exchange===filter.value).map(r=>'<article><b>'+r.symbol+'</b> · '+r.exchange+' <strong class="'+r.side+'">'+r.side+'</strong><p>Максимум: '+r.high.join(', ')+' | Минимум: '+r.low.join(', ')+'</p><p>Цена '+fmt(r.price)+' | TP '+fmt(r.tp)+' | SL '+fmt(r.sl)+'</p><small>'+(r.confirmed?'Подтверждение импульса':'Разворот не подтвержден')+'</small></article>').join('')||'Пока нет совпадений';document.getElementById('journal').innerHTML=d.trades.map(t=>'<article>'+t[0]+' '+t[1]+' '+t[2]+' | Вход '+fmt(t[3])+' | '+(t[7]?'PnL '+t[8].toFixed(2):'Открыта')+'</article>').join('')||'Нет сделок';}catch(e){statusEl.textContent='Ошибка обновления: '+e;}}
 const statusEl=document.getElementById('status');const filter=document.getElementById('filter');filter.onchange=refresh;refresh();setInterval(refresh,30000);
 </script></html>"""
 threading.Thread(target=loop,daemon=True).start()
