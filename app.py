@@ -6,6 +6,12 @@ app=Flask(__name__)
 lock=threading.Lock()
 state={'rows':[],'errors':{},'updated':0,'coverage':{},'balance':1000}
 cache={}
+scan_mutex=threading.Lock()
+def progress(message,**fields):
+ with lock:
+  state.update(fields)
+  state['stage']=message
+  state['events']=(state.get('events',[])+[{'time':time.time(),'message':message}])[-40:]
 asia={}
 failures={}
 retry={}
@@ -111,9 +117,11 @@ def scan_loop():
  while True:
   start=time.time();rows=[];prices={};errors={};coverage={}
   with lock:state['scan_started']=start
+  progress('Начало сканирования',scanned=0,total=0,scan_started=start,next_scan=start+180)
   print('SCAN START',flush=True)
   for ex in ['Binance','MEXC']:
    try:
+    progress('Запрос реальных котировок '+ex)
     print('FETCH '+ex,flush=True)
     ts=tickers(ex);print(ex+' TICKERS '+str(len(ts)),flush=True);prices.update({(ex,t[0]):t[1] for t in ts})
     # Rotate historical requests in bounded batches to respect API limits.
@@ -125,8 +133,12 @@ def scan_loop():
     if batch:history_pool.submit(load_batch,ex,batch)
     # Daily extrema are evaluated for every ticker even without history.
     batch=ts
-    with ThreadPoolExecutor(max_workers=4) as pool:
-     rows.extend(r for r in pool.map(lambda t:scan_one(ex,t,False),batch) if r)
+    progress(ex+': получено '+str(len(ts))+' токенов',total=len(ts)+sum(v['total'] for v in coverage.values()))
+    for i,t in enumerate(batch,1):
+     r=scan_one(ex,t,False)
+     if r:rows.append(r)
+     if i%20==0 or i==len(batch):
+      progress(ex+': '+str(i)+' / '+str(len(batch))+' — '+t[0],scanned=i+sum(v['total'] for v in coverage.values()),rows=list(rows))
     coverage[ex]=dict(total=len(ts),cached=sum((ex,t[0]) in cache for t in ts),history_errors=sum(k[0]==ex for k in failures))
    except Exception as e:errors[ex]=str(e);print(ex+' ERROR '+str(e),flush=True)
    with lock:state.update(rows=list(rows),errors=dict(errors),coverage=dict(coverage),updated=time.time())
@@ -134,6 +146,7 @@ def scan_loop():
   try:paper(rows,prices)
   except Exception as e:errors['paper']=str(e)
   with lock:state.update(rows=rows,errors=errors,coverage=coverage,updated=time.time(),asia_active=datetime.now(timezone.utc).hour<9)
+  progress('Проход завершён' if rows else 'Нет котировок: проверьте ошибки API',next_scan=start+180)
   print('SCAN COMPLETE '+str(len(rows))+' rows '+str(errors),flush=True)
   time.sleep(max(1,180-(time.time()-start)))
 @app.route('/healthz')
@@ -145,10 +158,10 @@ def api():
   return jsonify(dict(state,trades=trades,scanner_alive=bool(scanner_thread and scanner_thread.is_alive())))
 @app.route('/')
 def home():return render_template_string(HTML)
-HTML="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>EXTREME HUNTER PRO</title><style>body{background:#0b1220;color:#e3edf8;font:15px system-ui;margin:16px}h1{font-size:23px;color:#64e9e0}section,article{background:#152238;border:1px solid #293b54;border-radius:14px;padding:14px;margin:10px 0}small{color:#a8b9ce}.LONG{color:#46e4a0}.SHORT{color:#ff8290}select{background:#152238;color:white;padding:10px;border-radius:8px}b{font-size:18px}</style><h1>FUTURES EXTREME HUNTER PRO</h1><small>Демо • USDT Futures • 1–10% • 24ч / 7д / 30д • x3 • сканирование каждые 3 минуты</small><section id="status">Загрузка реальных котировок...</section><select id="filter"><option value="">Все биржи</option><option>Binance</option><option>MEXC</option></select><section><label for="distance">Расстояние до экстремума: <b id="pct">1%</b></label><input id="distance" type="range" min="1" max="10" step="1" value="1" style="width:100%;accent-color:#64e9e0"><small>1% — ближе к вершине или дну; 10% — шире зона поиска. Демо-сделки используют 1%.</small></section><div id="rows"></div><section>Азия: 03:00–12:00 Минск (00:00–09:00 UTC). Экстремумы с момента запуска наблюдения; приоритет 30д / 7д / 24ч.</section><h2>Журнал демо-сделок</h2><div id="journal"></div><script>
+HTML="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>EXTREME HUNTER PRO</title><style>body{background:#0b1220;color:#e3edf8;font:15px system-ui;margin:16px}h1{font-size:23px;color:#64e9e0}section,article{background:#152238;border:1px solid #293b54;border-radius:14px;padding:14px;margin:10px 0}small{color:#a8b9ce}.LONG{color:#46e4a0}.SHORT{color:#ff8290}select{background:#152238;color:white;padding:10px;border-radius:8px}b{font-size:18px}</style><h1>FUTURES EXTREME HUNTER PRO</h1><small>Демо • USDT Futures • 1–10% • 24ч / 7д / 30д • x3 • сканирование каждые 3 минуты</small><section id="status">Загрузка реальных котировок...</section><section><h2>Монитор сканирования</h2><b id="stage">Ожидание запуска</b><p id="counter">0 / 0</p><progress id="bar" value="0" max="1" style="width:100%"></progress><p id="next"></p><button id="manual" style="padding:12px;width:100%">Обновить монитор</button><div id="events" style="max-height:220px;overflow:auto;font:12px monospace"></div></section><select id="filter"><option value="">Все биржи</option><option>Binance</option><option>MEXC</option></select><section><label for="distance">Расстояние до экстремума: <b id="pct">1%</b></label><input id="distance" type="range" min="1" max="10" step="1" value="1" style="width:100%;accent-color:#64e9e0"><small>1% — ближе к вершине или дну; 10% — шире зона поиска. Демо-сделки используют 1%.</small></section><div id="rows"></div><section>Азия: 03:00–12:00 Минск (00:00–09:00 UTC). Экстремумы с момента запуска наблюдения; приоритет 30д / 7д / 24ч.</section><h2>Журнал демо-сделок</h2><div id="journal"></div><script>
 const fmt=x=>x===null?'нет данных':Number(x).toPrecision(7);
-let latest=null;async function refresh(){try{let d=latest=await(await fetch('/api',{cache:'no-store'})).json();statusEl.textContent='Сканер: '+(d.scanner_alive?'работает':'остановлен')+' | Баланс: '+d.balance.toFixed(2)+' USDT | Азия: '+(d.asia_active?'активна':'вне окна')+' | '+(d.updated?new Date(d.updated*1000).toLocaleString():'первый проход')+' | '+JSON.stringify(d.coverage)+' | '+JSON.stringify(d.errors);document.getElementById('rows').innerHTML=d.rows.filter(r=>!filter.value||r.exchange===filter.value).map(r=>{let z=Number(distance.value)/100;let high=r.ranges.filter(([a,h,l])=>h>0&&(h-r.price)/h>=0&&(h-r.price)/h<=z).map(([a,h])=>a+' ('+((h-r.price)/h*100).toFixed(2)+'%)');let low=r.ranges.filter(([a,h,l])=>l>0&&(r.price-l)/l>=0&&(r.price-l)/l<=z).map(([a,h,l])=>a+' ('+((r.price-l)/l*100).toFixed(2)+'%)');return {...r,high,low,side:high.length&&low.length?'WAIT':high.length?'SHORT':'LONG',confirmed:r.confirmed&&((high.length&&!low.length&&r.side==='SHORT')||(low.length&&!high.length&&r.side==='LONG'))};}).filter(r=>r.high.length||r.low.length).map(r=>'<article><b>'+r.symbol+'</b> · '+r.exchange+' <strong class="'+r.side+'">'+r.side+'</strong><p>Максимум: '+r.high.join(', ')+' | Минимум: '+r.low.join(', ')+'</p><p>Цена '+fmt(r.price)+' | TP '+fmt(r.tp)+' | SL '+fmt(r.sl)+'</p><small>'+(r.confirmed?'Подтверждение импульса':'Разворот не подтвержден')+'</small></article>').join('')||(!d.updated?'Первое сканирование...':Object.keys(d.errors).length?'Нет совпадений; проверьте ошибки бирж выше':'В выбранной зоне нет токенов. Ближайшие: '+d.rows.filter(r=>!filter.value||r.exchange===filter.value).map(r=>({s:r.symbol,e:r.exchange,v:Math.min(...r.ranges.flatMap(([a,h,l])=>[Math.abs(h-r.price)/h*100,Math.abs(r.price-l)/l*100]))})).sort((a,b)=>a.v-b.v).slice(0,10).map(r=>'<p>'+r.s+' '+r.e+' — '+r.v.toFixed(2)+'%</p>').join(''));document.getElementById('journal').innerHTML=d.trades.map(t=>'<article>'+t[0]+' '+t[1]+' '+t[2]+' | Вход '+fmt(t[3])+' | '+(t[7]?'PnL '+t[8].toFixed(2):'Открыта')+'</article>').join('')||'Нет сделок';}catch(e){statusEl.textContent='Ошибка обновления: '+e;}}
-const statusEl=document.getElementById('status');const filter=document.getElementById('filter');const distance=document.getElementById('distance');distance.value=localStorage.getItem('extremeDistance')||'1';document.getElementById('pct').textContent=distance.value+'%';distance.oninput=()=>{document.getElementById('pct').textContent=distance.value+'%';localStorage.setItem('extremeDistance',distance.value);refresh();};filter.onchange=refresh;refresh();setInterval(refresh,10000);
+let latest=null;async function refresh(){try{let d=latest=await(await fetch('/api',{cache:'no-store'})).json();document.getElementById('stage').textContent=d.stage||'Запуск сканера';document.getElementById('counter').textContent='Проверено '+(d.scanned||0)+' / '+(d.total||0)+' | Получено строк: '+d.rows.length;document.getElementById('bar').max=d.total||1;document.getElementById('bar').value=d.scanned||0;document.getElementById('next').textContent=d.next_scan?'Следующий проход: '+new Date(d.next_scan*1000).toLocaleTimeString():'';document.getElementById('events').textContent=(d.events||[]).slice().reverse().map(e=>new Date(e.time*1000).toLocaleTimeString()+' '+e.message).join('\\n');document.getElementById('events').style.whiteSpace='pre-wrap';statusEl.textContent='Сканер: '+(d.scanner_alive?'работает':'остановлен')+' | Баланс: '+d.balance.toFixed(2)+' USDT | Азия: '+(d.asia_active?'активна':'вне окна')+' | '+(d.updated?new Date(d.updated*1000).toLocaleString():'первый проход')+' | '+JSON.stringify(d.coverage)+' | '+JSON.stringify(d.errors);document.getElementById('rows').innerHTML=d.rows.filter(r=>!filter.value||r.exchange===filter.value).map(r=>{let z=Number(distance.value)/100;let high=r.ranges.filter(([a,h,l])=>h>0&&(h-r.price)/h>=0&&(h-r.price)/h<=z).map(([a,h])=>a+' ('+((h-r.price)/h*100).toFixed(2)+'%)');let low=r.ranges.filter(([a,h,l])=>l>0&&(r.price-l)/l>=0&&(r.price-l)/l<=z).map(([a,h,l])=>a+' ('+((r.price-l)/l*100).toFixed(2)+'%)');return {...r,high,low,side:high.length&&low.length?'WAIT':high.length?'SHORT':'LONG',confirmed:r.confirmed&&((high.length&&!low.length&&r.side==='SHORT')||(low.length&&!high.length&&r.side==='LONG'))};}).filter(r=>r.high.length||r.low.length).map(r=>'<article><b>'+r.symbol+'</b> · '+r.exchange+' <strong class="'+r.side+'">'+r.side+'</strong><p>Максимум: '+r.high.join(', ')+' | Минимум: '+r.low.join(', ')+'</p><p>Цена '+fmt(r.price)+' | TP '+fmt(r.tp)+' | SL '+fmt(r.sl)+'</p><small>'+(r.confirmed?'Подтверждение импульса':'Разворот не подтвержден')+'</small></article>').join('')||(!d.updated?'Первое сканирование...':Object.keys(d.errors).length?'Нет совпадений; проверьте ошибки бирж выше':'В выбранной зоне нет токенов. Ближайшие: '+d.rows.filter(r=>!filter.value||r.exchange===filter.value).map(r=>({s:r.symbol,e:r.exchange,v:Math.min(...r.ranges.flatMap(([a,h,l])=>[Math.abs(h-r.price)/h*100,Math.abs(r.price-l)/l*100]))})).sort((a,b)=>a.v-b.v).slice(0,10).map(r=>'<p>'+r.s+' '+r.e+' — '+r.v.toFixed(2)+'%</p>').join(''));document.getElementById('journal').innerHTML=d.trades.map(t=>'<article>'+t[0]+' '+t[1]+' '+t[2]+' | Вход '+fmt(t[3])+' | '+(t[7]?'PnL '+t[8].toFixed(2):'Открыта')+'</article>').join('')||'Нет сделок';}catch(e){statusEl.textContent='Ошибка обновления: '+e;}}
+const statusEl=document.getElementById('status');const filter=document.getElementById('filter');const distance=document.getElementById('distance');distance.value=localStorage.getItem('extremeDistance')||'1';document.getElementById('pct').textContent=distance.value+'%';distance.oninput=()=>{document.getElementById('pct').textContent=distance.value+'%';localStorage.setItem('extremeDistance',distance.value);refresh();};filter.onchange=refresh;refresh();document.getElementById('manual').onclick=refresh;setInterval(refresh,2000);
 </script></html>"""
 def loop():
  while True:
