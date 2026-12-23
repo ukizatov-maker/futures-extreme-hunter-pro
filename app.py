@@ -1,0 +1,109 @@
+import time, threading, requests, sqlite3, math
+from flask import Flask, jsonify, render_template_string
+from concurrent.futures import ThreadPoolExecutor
+app=Flask(__name__)
+lock=threading.Lock()
+state={'rows':[],'errors':{},'updated':0,'coverage':{},'balance':1000}
+cache={}
+db=sqlite3.connect('paper.db',check_same_thread=False)
+db.execute('create table if not exists trades (id integer primary key, exchange text, symbol text, side text, entry real, tp real, sl real, qty real, opened real, closed real, pnl real)')
+db.commit()
+def get(url,params=None):
+ r=requests.get(url,params=params,timeout=12);r.raise_for_status();return r.json()
+def tickers(ex):
+ if ex=='Binance':
+  base='https://fapi.binance.com'
+  info=get(base+'/fapi/v1/exchangeInfo')
+  allowed={x['symbol'] for x in info['symbols'] if x['status']=='TRADING' and x['contractType']=='PERPETUAL' and x['quoteAsset']=='USDT'}
+  return [(x['symbol'],float(x['lastPrice']),float(x['highPrice']),float(x['lowPrice'])) for x in get(base+'/fapi/v1/ticker/24hr') if x['symbol'] in allowed]
+ base='https://contract.mexc.com'
+ info=get(base+'/api/v1/contract/detail')['data']
+ allowed={x['symbol'] for x in info if x.get('quoteCoin')=='USDT' and x.get('state')==0}
+ return [(x['symbol'],float(x['lastPrice']),float(x['high24Price']),float(x['lower24Price'])) for x in get(base+'/api/v1/contract/ticker')['data'] if x['symbol'] in allowed]
+def history(ex,s):
+ key=(ex,s)
+ if key in cache and time.time()-cache[key][0]<900:return cache[key][1]
+ if ex=='Binance':
+  data=get('https://fapi.binance.com/fapi/v1/klines',{'symbol':s,'interval':'1h','limit':721})
+  bars=[(float(x[2]),float(x[3]),float(x[4])) for x in data]
+ else:
+  now=int(time.time())
+  d=get('https://contract.mexc.com/api/v1/contract/kline/'+s,{'interval':'Min60','start':now-721*3600,'end':now})['data']
+  bars=list(zip(map(float,d['high']),map(float,d['low']),map(float,d['close'])))
+ cache[key]=(time.time(),bars)
+ return bars
+def scan_one(ex,t):
+ s,p,h,l=t
+ try:
+  if p<=0:return None
+  b=history(ex,s)
+  if len(b)<24:return None
+  ranges=[('24ч',h,l)]
+  for n,label in [(168,'7д'),(720,'30д')]:
+   if len(b)>=n:ranges.append((label,max(x[0] for x in b[-n:]),min(x[1] for x in b[-n:])))
+  highs=[a for a,h,l in ranges if 0<= (h-p)/p<=.01]
+  lows=[a for a,h,l in ranges if 0<= (p-l)/p<=.01]
+  if not highs and not lows:return None
+  closes=[x[2] for x in b[-15:]]
+  atr=sum(max(x[0]-x[1],abs(x[0]-b[i-1][2]),abs(x[1]-b[i-1][2])) for i,x in enumerate(b) if i>=len(b)-14)/14
+  if atr<=0:return None
+  side='SHORT' if highs and not lows else 'LONG' if lows and not highs else 'WAIT'
+  confirmed=(side=='SHORT' and closes[-1]<closes[-2]<closes[-3]) or (side=='LONG' and closes[-1]>closes[-2]>closes[-3])
+  risk=max(atr,p*.003)
+  sl=p+risk if side=='SHORT' else p-risk
+  tp=p-2*risk if side=='SHORT' else p+2*risk
+  return dict(exchange=ex,symbol=s,price=p,high=highs,low=lows,side=side,confirmed=confirmed,sl=sl,tp=tp,score=len(highs)+len(lows),ranges=ranges)
+ except Exception:return None
+def paper(rows,prices):
+ with lock:
+  for id,ex,s,side,entry,tp,sl,qty in db.execute('select id,exchange,symbol,side,entry,tp,sl,qty from trades where closed is null').fetchall():
+   p=prices.get((ex,s))
+   if p is None:continue
+   if (side=='LONG' and (p>=tp or p<=sl)) or (side=='SHORT' and (p<=tp or p>=sl)):
+    pnl=(p-entry)*qty*(1 if side=='LONG' else -1)-.0006*qty*(p+entry)
+    db.execute('update trades set closed=?,pnl=? where id=?',(time.time(),pnl,id))
+  balance=1000+db.execute('select coalesce(sum(pnl),0) from trades').fetchone()[0]
+  active=db.execute('select count(*) from trades where closed is null').fetchone()[0]
+  if not active and balance>=100:
+   for r in rows:
+    if not r['confirmed'] or r['tp']<=0 or r['sl']<=0:continue
+    if abs(r['sl']-r['price'])*300/r['price']+0.36>balance*.02:continue
+    recent=db.execute('select count(*) from trades where exchange=? and symbol=? and opened>?',(r['exchange'],r['symbol'],time.time()-3600)).fetchone()[0]
+    if recent:continue
+    db.execute('insert into trades(exchange,symbol,side,entry,tp,sl,qty,opened) values(?,?,?,?,?,?,?,?)',(r['exchange'],r['symbol'],r['side'],r['price'],r['tp'],r['sl'],300/r['price'],time.time()))
+    break
+  db.commit()
+  state['balance']=balance
+def loop():
+ while True:
+  start=time.time();rows=[];prices={};errors={};coverage={}
+  for ex in ['Binance','MEXC']:
+   try:
+    ts=tickers(ex);prices.update({(ex,t[0]):t[1] for t in ts})
+    # Rotate historical requests in bounded batches to respect API limits.
+    missing=[t for t in ts if (ex,t[0]) not in cache or time.time()-cache[(ex,t[0])][0]>=900]
+    ready=[t for t in ts if t not in missing]
+    batch=ready+missing[:60]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+     rows.extend(r for r in pool.map(lambda t:scan_one(ex,t),batch) if r)
+    coverage[ex]=dict(total=len(ts),cached=sum((ex,t[0]) in cache for t in ts))
+   except Exception as e:errors[ex]=str(e)
+  rows.sort(key=lambda r:(r['confirmed'],r['score']),reverse=True)
+  paper(rows,prices)
+  with lock:state.update(rows=rows,errors=errors,coverage=coverage,updated=time.time())
+  time.sleep(max(1,30-(time.time()-start)))
+@app.route('/healthz')
+def health():return 'ok'
+@app.route('/api')
+def api():
+ with lock:
+  trades=db.execute('select exchange,symbol,side,entry,tp,sl,opened,closed,pnl from trades order by id desc limit 100').fetchall()
+  return jsonify(dict(state,trades=trades))
+@app.route('/')
+def home():return render_template_string(HTML)
+HTML="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>EXTREME HUNTER PRO</title><style>body{background:#0b1220;color:#e3edf8;font:15px system-ui;margin:16px}h1{font-size:23px;color:#64e9e0}section,article{background:#152238;border:1px solid #293b54;border-radius:14px;padding:14px;margin:10px 0}small{color:#a8b9ce}.LONG{color:#46e4a0}.SHORT{color:#ff8290}select{background:#152238;color:white;padding:10px;border-radius:8px}b{font-size:18px}</style><h1>FUTURES EXTREME HUNTER PRO</h1><small>Демо • USDT Futures • 1% • 24ч / 7д / 30д • x3</small><section id="status">Загрузка реальных котировок...</section><select id="filter"><option value="">Все биржи</option><option>Binance</option><option>MEXC</option></select><div id="rows"></div><h2>Журнал демо-сделок</h2><div id="journal"></div><script>
+const fmt=x=>Number(x).toPrecision(7);
+async function refresh(){try{let d=await(await fetch('/api')).json();statusEl.textContent='Баланс: '+d.balance.toFixed(2)+' USDT | '+(d.updated?new Date(d.updated*1000).toLocaleString():'первый проход')+' | '+JSON.stringify(d.coverage)+' | '+JSON.stringify(d.errors);document.getElementById('rows').innerHTML=d.rows.filter(r=>!filter.value||r.exchange===filter.value).map(r=>'<article><b>'+r.symbol+'</b> · '+r.exchange+' <strong class="'+r.side+'">'+r.side+'</strong><p>Максимум: '+r.high.join(', ')+' | Минимум: '+r.low.join(', ')+'</p><p>Цена '+fmt(r.price)+' | TP '+fmt(r.tp)+' | SL '+fmt(r.sl)+'</p><small>'+(r.confirmed?'Подтверждение импульса':'Разворот не подтвержден')+'</small></article>').join('')||'Пока нет совпадений';document.getElementById('journal').innerHTML=d.trades.map(t=>'<article>'+t[0]+' '+t[1]+' '+t[2]+' | Вход '+fmt(t[3])+' | '+(t[7]?'PnL '+t[8].toFixed(2):'Открыта')+'</article>').join('')||'Нет сделок';}catch(e){statusEl.textContent='Ошибка обновления: '+e;}}
+const statusEl=document.getElementById('status');const filter=document.getElementById('filter');filter.onchange=refresh;refresh();setInterval(refresh,30000);
+</script></html>"""
+threading.Thread(target=loop,daemon=True).start()
