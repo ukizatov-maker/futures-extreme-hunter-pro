@@ -5,6 +5,8 @@ app=Flask(__name__)
 lock=threading.Lock()
 state={'rows':[],'errors':{},'updated':0,'coverage':{},'balance':1000}
 cache={}
+failures={}
+retry={}
 db=sqlite3.connect('paper.db',check_same_thread=False)
 db.execute('create table if not exists trades (id integer primary key, exchange text, symbol text, side text, entry real, tp real, sl real, qty real, opened real, closed real, pnl real)')
 db.commit()
@@ -19,7 +21,7 @@ def tickers(ex):
  base='https://contract.mexc.com'
  info=get(base+'/api/v1/contract/detail')['data']
  allowed={x['symbol'] for x in info if x.get('quoteCoin')=='USDT' and x.get('state')==0}
- return [(x['symbol'],float(x['lastPrice']),float(x['high24Price']),float(x['lower24Price'])) for x in get(base+'/api/v1/contract/ticker')['data'] if x['symbol'] in allowed]
+ return [(x['symbol'],float(x['lastPrice']),float(x['high24Price']),float(x.get('lower24Price',x.get('low24Price')))) for x in get(base+'/api/v1/contract/ticker')['data'] if x['symbol'] in allowed]
 def history(ex,s):
  key=(ex,s)
  if key in cache and time.time()-cache[key][0]<900:return cache[key][1]
@@ -32,18 +34,27 @@ def history(ex,s):
   bars=list(zip(map(float,d['high']),map(float,d['low']),map(float,d['close'])))
  cache[key]=(time.time(),bars)
  return bars
-def scan_one(ex,t):
+def scan_one(ex,t,load=True):
  s,p,h,l=t
  try:
   if p<=0:return None
-  b=history(ex,s)
-  if len(b)<24:return None
-  ranges=[('24ч',h,l)]
+  ranges=[('24ч',max(h,p),min(l,p))]
+  key=(ex,s)
+  b=cache.get(key,(0,[]))[1]
+  if load and time.time()-cache.get(key,(0,[]))[0]>=900 and time.time()-retry.get(key,0)>120:
+   retry[key]=time.time()
+   try:
+    b=history(ex,s)
+    failures.pop(key,None)
+   except Exception as e:failures[key]=str(e)
   for n,label in [(168,'7д'),(720,'30д')]:
    if len(b)>=n:ranges.append((label,max(x[0] for x in b[-n:]),min(x[1] for x in b[-n:])))
   highs=[a for a,h,l in ranges if 0<= (h-p)/p<=.01]
   lows=[a for a,h,l in ranges if 0<= (p-l)/p<=.01]
   if not highs and not lows:return None
+  if len(b)<15:
+   side='SHORT' if highs and not lows else 'LONG' if lows and not highs else 'WAIT'
+   return dict(exchange=ex,symbol=s,price=p,high=highs,low=lows,side=side,confirmed=False,sl=None,tp=None,score=len(highs)+len(lows),ranges=ranges)
   closes=[x[2] for x in b[-15:]]
   atr=sum(max(x[0]-x[1],abs(x[0]-b[i-1][2]),abs(x[1]-b[i-1][2])) for i,x in enumerate(b) if i>=len(b)-14)/14
   if atr<=0:return None
@@ -53,7 +64,9 @@ def scan_one(ex,t):
   sl=p+risk if side=='SHORT' else p-risk
   tp=p-2*risk if side=='SHORT' else p+2*risk
   return dict(exchange=ex,symbol=s,price=p,high=highs,low=lows,side=side,confirmed=confirmed,sl=sl,tp=tp,score=len(highs)+len(lows),ranges=ranges)
- except Exception:return None
+ except Exception as e:
+  failures[(ex,s)]=str(e)
+  return None
 def paper(rows,prices):
  with lock:
   for id,ex,s,side,entry,tp,sl,qty in db.execute('select id,exchange,symbol,side,entry,tp,sl,qty from trades where closed is null').fetchall():
@@ -83,10 +96,15 @@ def loop():
     # Rotate historical requests in bounded batches to respect API limits.
     missing=[t for t in ts if (ex,t[0]) not in cache or time.time()-cache[(ex,t[0])][0]>=900]
     ready=[t for t in ts if t not in missing]
-    batch=ready+missing[:60]
+    eligible=[t for t in missing if time.time()-retry.get((ex,t[0]),0)>120]
+    batch=eligible[:40]
     with ThreadPoolExecutor(max_workers=4) as pool:
-     rows.extend(r for r in pool.map(lambda t:scan_one(ex,t),batch) if r)
-    coverage[ex]=dict(total=len(ts),cached=sum((ex,t[0]) in cache for t in ts))
+     list(pool.map(lambda t:scan_one(ex,t),batch))
+    # Daily extrema are evaluated for every ticker even without history.
+    batch=ts
+    with ThreadPoolExecutor(max_workers=4) as pool:
+     rows.extend(r for r in pool.map(lambda t:scan_one(ex,t,False),batch) if r)
+    coverage[ex]=dict(total=len(ts),cached=sum((ex,t[0]) in cache for t in ts),history_errors=sum(k[0]==ex for k in failures))
    except Exception as e:errors[ex]=str(e)
   rows.sort(key=lambda r:(r['confirmed'],r['score']),reverse=True)
   paper(rows,prices)
@@ -102,7 +120,7 @@ def api():
 @app.route('/')
 def home():return render_template_string(HTML)
 HTML="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>EXTREME HUNTER PRO</title><style>body{background:#0b1220;color:#e3edf8;font:15px system-ui;margin:16px}h1{font-size:23px;color:#64e9e0}section,article{background:#152238;border:1px solid #293b54;border-radius:14px;padding:14px;margin:10px 0}small{color:#a8b9ce}.LONG{color:#46e4a0}.SHORT{color:#ff8290}select{background:#152238;color:white;padding:10px;border-radius:8px}b{font-size:18px}</style><h1>FUTURES EXTREME HUNTER PRO</h1><small>Демо • USDT Futures • 1% • 24ч / 7д / 30д • x3</small><section id="status">Загрузка реальных котировок...</section><select id="filter"><option value="">Все биржи</option><option>Binance</option><option>MEXC</option></select><div id="rows"></div><h2>Журнал демо-сделок</h2><div id="journal"></div><script>
-const fmt=x=>Number(x).toPrecision(7);
+const fmt=x=>x===null?'нет данных':Number(x).toPrecision(7);
 async function refresh(){try{let d=await(await fetch('/api')).json();statusEl.textContent='Баланс: '+d.balance.toFixed(2)+' USDT | '+(d.updated?new Date(d.updated*1000).toLocaleString():'первый проход')+' | '+JSON.stringify(d.coverage)+' | '+JSON.stringify(d.errors);document.getElementById('rows').innerHTML=d.rows.filter(r=>!filter.value||r.exchange===filter.value).map(r=>'<article><b>'+r.symbol+'</b> · '+r.exchange+' <strong class="'+r.side+'">'+r.side+'</strong><p>Максимум: '+r.high.join(', ')+' | Минимум: '+r.low.join(', ')+'</p><p>Цена '+fmt(r.price)+' | TP '+fmt(r.tp)+' | SL '+fmt(r.sl)+'</p><small>'+(r.confirmed?'Подтверждение импульса':'Разворот не подтвержден')+'</small></article>').join('')||'Пока нет совпадений';document.getElementById('journal').innerHTML=d.trades.map(t=>'<article>'+t[0]+' '+t[1]+' '+t[2]+' | Вход '+fmt(t[3])+' | '+(t[7]?'PnL '+t[8].toFixed(2):'Открыта')+'</article>').join('')||'Нет сделок';}catch(e){statusEl.textContent='Ошибка обновления: '+e;}}
 const statusEl=document.getElementById('status');const filter=document.getElementById('filter');filter.onchange=refresh;refresh();setInterval(refresh,30000);
 </script></html>"""
