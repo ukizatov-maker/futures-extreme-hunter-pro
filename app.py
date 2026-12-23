@@ -13,13 +13,12 @@ db=sqlite3.connect('paper.db',check_same_thread=False)
 db.execute('create table if not exists trades (id integer primary key, exchange text, symbol text, side text, entry real, tp real, sl real, qty real, opened real, closed real, pnl real)')
 db.commit()
 def get(url,params=None):
- r=requests.get(url,params=params,timeout=12);r.raise_for_status();return r.json()
+ r=requests.get(url,params=params,timeout=(4,8));r.raise_for_status();return r.json()
 def tickers(ex):
  if ex=='Binance':
   base='https://fapi.binance.com'
-  info=get(base+'/fapi/v1/exchangeInfo')
-  allowed={x['symbol'] for x in info['symbols'] if x['status']=='TRADING' and x['contractType']=='PERPETUAL' and x['quoteAsset']=='USDT'}
-  return [(x['symbol'],float(x['lastPrice']),float(x['highPrice']),float(x['lowPrice'])) for x in get(base+'/fapi/v1/ticker/24hr') if x['symbol'] in allowed]
+  allowed=None
+  return [(x['symbol'],float(x['lastPrice']),float(x['highPrice']),float(x['lowPrice'])) for x in get(base+'/fapi/v1/ticker/24hr') if x['symbol'].endswith('USDT') and float(x['lowPrice'])>0]
  base='https://contract.mexc.com'
  allowed=None
  out=[]
@@ -111,6 +110,7 @@ def load_batch(ex,batch):
 def scan_loop():
  while True:
   start=time.time();rows=[];prices={};errors={};coverage={}
+  with lock:state['scan_started']=start
   print('SCAN START',flush=True)
   for ex in ['Binance','MEXC']:
    try:
@@ -142,12 +142,12 @@ def health():return 'ok'
 def api():
  with lock:
   trades=db.execute('select exchange,symbol,side,entry,tp,sl,opened,closed,pnl from trades order by id desc limit 100').fetchall()
-  return jsonify(dict(state,trades=trades))
+  return jsonify(dict(state,trades=trades,scanner_alive=bool(scanner_thread and scanner_thread.is_alive())))
 @app.route('/')
 def home():return render_template_string(HTML)
 HTML="""<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>EXTREME HUNTER PRO</title><style>body{background:#0b1220;color:#e3edf8;font:15px system-ui;margin:16px}h1{font-size:23px;color:#64e9e0}section,article{background:#152238;border:1px solid #293b54;border-radius:14px;padding:14px;margin:10px 0}small{color:#a8b9ce}.LONG{color:#46e4a0}.SHORT{color:#ff8290}select{background:#152238;color:white;padding:10px;border-radius:8px}b{font-size:18px}</style><h1>FUTURES EXTREME HUNTER PRO</h1><small>Демо • USDT Futures • 1–10% • 24ч / 7д / 30д • x3 • сканирование каждые 3 минуты</small><section id="status">Загрузка реальных котировок...</section><select id="filter"><option value="">Все биржи</option><option>Binance</option><option>MEXC</option></select><section><label for="distance">Расстояние до экстремума: <b id="pct">1%</b></label><input id="distance" type="range" min="1" max="10" step="1" value="1" style="width:100%;accent-color:#64e9e0"><small>1% — ближе к вершине или дну; 10% — шире зона поиска. Демо-сделки используют 1%.</small></section><div id="rows"></div><section>Азия: 03:00–12:00 Минск (00:00–09:00 UTC). Экстремумы с момента запуска наблюдения; приоритет 30д / 7д / 24ч.</section><h2>Журнал демо-сделок</h2><div id="journal"></div><script>
 const fmt=x=>x===null?'нет данных':Number(x).toPrecision(7);
-let latest=null;async function refresh(){try{let d=latest=await(await fetch('/api',{cache:'no-store'})).json();statusEl.textContent='Баланс: '+d.balance.toFixed(2)+' USDT | Азия: '+(d.asia_active?'активна':'вне окна')+' | '+(d.updated?new Date(d.updated*1000).toLocaleString():'первый проход')+' | '+JSON.stringify(d.coverage)+' | '+JSON.stringify(d.errors);document.getElementById('rows').innerHTML=d.rows.filter(r=>!filter.value||r.exchange===filter.value).map(r=>{let z=Number(distance.value)/100;let high=r.ranges.filter(([a,h,l])=>h>0&&(h-r.price)/h>=0&&(h-r.price)/h<=z).map(([a,h])=>a+' ('+((h-r.price)/h*100).toFixed(2)+'%)');let low=r.ranges.filter(([a,h,l])=>l>0&&(r.price-l)/l>=0&&(r.price-l)/l<=z).map(([a,h,l])=>a+' ('+((r.price-l)/l*100).toFixed(2)+'%)');return {...r,high,low,side:high.length&&low.length?'WAIT':high.length?'SHORT':'LONG',confirmed:r.confirmed&&((high.length&&!low.length&&r.side==='SHORT')||(low.length&&!high.length&&r.side==='LONG'))};}).filter(r=>r.high.length||r.low.length).map(r=>'<article><b>'+r.symbol+'</b> · '+r.exchange+' <strong class="'+r.side+'">'+r.side+'</strong><p>Максимум: '+r.high.join(', ')+' | Минимум: '+r.low.join(', ')+'</p><p>Цена '+fmt(r.price)+' | TP '+fmt(r.tp)+' | SL '+fmt(r.sl)+'</p><small>'+(r.confirmed?'Подтверждение импульса':'Разворот не подтвержден')+'</small></article>').join('')||(!d.updated?'Первое сканирование...':Object.keys(d.errors).length?'Нет совпадений; проверьте ошибки бирж выше':'В выбранной зоне нет токенов. Ближайшие: '+d.rows.filter(r=>!filter.value||r.exchange===filter.value).map(r=>({s:r.symbol,e:r.exchange,v:Math.min(...r.ranges.flatMap(([a,h,l])=>[Math.abs(h-r.price)/h*100,Math.abs(r.price-l)/l*100]))})).sort((a,b)=>a.v-b.v).slice(0,10).map(r=>'<p>'+r.s+' '+r.e+' — '+r.v.toFixed(2)+'%</p>').join(''));document.getElementById('journal').innerHTML=d.trades.map(t=>'<article>'+t[0]+' '+t[1]+' '+t[2]+' | Вход '+fmt(t[3])+' | '+(t[7]?'PnL '+t[8].toFixed(2):'Открыта')+'</article>').join('')||'Нет сделок';}catch(e){statusEl.textContent='Ошибка обновления: '+e;}}
+let latest=null;async function refresh(){try{let d=latest=await(await fetch('/api',{cache:'no-store'})).json();statusEl.textContent='Сканер: '+(d.scanner_alive?'работает':'остановлен')+' | Баланс: '+d.balance.toFixed(2)+' USDT | Азия: '+(d.asia_active?'активна':'вне окна')+' | '+(d.updated?new Date(d.updated*1000).toLocaleString():'первый проход')+' | '+JSON.stringify(d.coverage)+' | '+JSON.stringify(d.errors);document.getElementById('rows').innerHTML=d.rows.filter(r=>!filter.value||r.exchange===filter.value).map(r=>{let z=Number(distance.value)/100;let high=r.ranges.filter(([a,h,l])=>h>0&&(h-r.price)/h>=0&&(h-r.price)/h<=z).map(([a,h])=>a+' ('+((h-r.price)/h*100).toFixed(2)+'%)');let low=r.ranges.filter(([a,h,l])=>l>0&&(r.price-l)/l>=0&&(r.price-l)/l<=z).map(([a,h,l])=>a+' ('+((r.price-l)/l*100).toFixed(2)+'%)');return {...r,high,low,side:high.length&&low.length?'WAIT':high.length?'SHORT':'LONG',confirmed:r.confirmed&&((high.length&&!low.length&&r.side==='SHORT')||(low.length&&!high.length&&r.side==='LONG'))};}).filter(r=>r.high.length||r.low.length).map(r=>'<article><b>'+r.symbol+'</b> · '+r.exchange+' <strong class="'+r.side+'">'+r.side+'</strong><p>Максимум: '+r.high.join(', ')+' | Минимум: '+r.low.join(', ')+'</p><p>Цена '+fmt(r.price)+' | TP '+fmt(r.tp)+' | SL '+fmt(r.sl)+'</p><small>'+(r.confirmed?'Подтверждение импульса':'Разворот не подтвержден')+'</small></article>').join('')||(!d.updated?'Первое сканирование...':Object.keys(d.errors).length?'Нет совпадений; проверьте ошибки бирж выше':'В выбранной зоне нет токенов. Ближайшие: '+d.rows.filter(r=>!filter.value||r.exchange===filter.value).map(r=>({s:r.symbol,e:r.exchange,v:Math.min(...r.ranges.flatMap(([a,h,l])=>[Math.abs(h-r.price)/h*100,Math.abs(r.price-l)/l*100]))})).sort((a,b)=>a.v-b.v).slice(0,10).map(r=>'<p>'+r.s+' '+r.e+' — '+r.v.toFixed(2)+'%</p>').join(''));document.getElementById('journal').innerHTML=d.trades.map(t=>'<article>'+t[0]+' '+t[1]+' '+t[2]+' | Вход '+fmt(t[3])+' | '+(t[7]?'PnL '+t[8].toFixed(2):'Открыта')+'</article>').join('')||'Нет сделок';}catch(e){statusEl.textContent='Ошибка обновления: '+e;}}
 const statusEl=document.getElementById('status');const filter=document.getElementById('filter');const distance=document.getElementById('distance');distance.value=localStorage.getItem('extremeDistance')||'1';document.getElementById('pct').textContent=distance.value+'%';distance.oninput=()=>{document.getElementById('pct').textContent=distance.value+'%';localStorage.setItem('extremeDistance',distance.value);refresh();};filter.onchange=refresh;refresh();setInterval(refresh,10000);
 </script></html>"""
 def loop():
@@ -158,4 +158,14 @@ def loop():
    traceback.print_exc()
    with lock:state['errors']['scanner']=str(e)
    time.sleep(5)
-threading.Thread(target=loop,daemon=True).start()
+scanner_guard=threading.Lock()
+scanner_thread=None
+@app.before_request
+def ensure_scanner():
+ global scanner_thread
+ with scanner_guard:
+  if scanner_thread is None or not scanner_thread.is_alive():
+   scanner_thread=threading.Thread(target=loop,daemon=True)
+   scanner_thread.start()
+   print('SCANNER STARTED FROM REQUEST',flush=True)
+
